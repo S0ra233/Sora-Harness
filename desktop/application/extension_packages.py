@@ -41,6 +41,15 @@ def managed_versions(root, *, issues=None):
     return result
 
 
+def _is_link_or_junction(path):
+    """检查符号链接与 Windows 目录联接，不跟随目标并兼容 Python 3.11。"""
+    metadata = path.lstat()
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0)
+    return bool(mount_point and getattr(metadata, "st_reparse_tag", 0) == mount_point)
+
+
 def _safe_relative(value):
     value = value.replace("\\", "/")
     path = PurePosixPath(value)
@@ -77,7 +86,7 @@ def install_package(root, source):
             for index, path in enumerate(source.rglob("*")):
                 if index >= MAX_FILES:
                     raise ValueError("扩展目录条目超过10000项。")
-                if path.is_symlink() or path.is_junction():
+                if _is_link_or_junction(path):
                     raise ValueError("扩展包不接受符号链接或目录联接。")
                 if any(part in {".git", "__pycache__", ".venv"} for part in path.relative_to(source).parts):
                     continue
