@@ -33,16 +33,151 @@ function Invoke-Native([string]$Executable, [string[]]$Arguments) {
     if ($code -ne 0) { throw "构建命令失败，退出码 $code；记录保留在 $logFile" }
 }
 
+function Test-PythonExecutable([string]$Executable) {
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        return @{ Ok = $false; ExitCode = -1; Version = ""; Base = ""; Reason = "未找到 Python 可执行文件：$Executable" }
+    }
+    $probe = 'import os,sys;v=sys.version_info;b=getattr(sys,''_base_executable'',sys.executable) or sys.executable;print(v[0],v[1],v[2],os.path.realpath(b),sep=''\t'')'
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $lines = @(& $Executable -c $probe 2>&1 | ForEach-Object { $_.ToString() })
+        $code = $LASTEXITCODE
+    }
+    catch {
+        return @{ Ok = $false; ExitCode = -1; Version = ""; Base = ""; Reason = "Python 无法启动：$($_.Exception.Message)" }
+    }
+    finally { $ErrorActionPreference = $previous }
+    $detail = (($lines | Where-Object { $_.Trim() }) -join " | ").Trim()
+    if ($code -ne 0) {
+        if ($detail) { Add-Content -LiteralPath $logFile -Value "[probe] $Executable -> exit $code : $detail" -Encoding UTF8 }
+        $reason = "Python 无法启动，退出码 $code"
+        if ($detail) { $reason = "$reason：$detail" }
+        return @{ Ok = $false; ExitCode = $code; Version = ""; Base = ""; Reason = $reason }
+    }
+    $lastLine = ($lines | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    $parts = if ($lastLine) { $lastLine -split "`t", 4 } else { @() }
+    if ($parts.Count -lt 4) {
+        return @{ Ok = $false; ExitCode = 0; Version = ""; Base = ""; Reason = "无法识别 Python 版本输出：$detail" }
+    }
+    $major = 0; $minor = 0; $micro = 0
+    if (-not [int]::TryParse($parts[0], [ref]$major) -or -not [int]::TryParse($parts[1], [ref]$minor) -or -not [int]::TryParse($parts[2], [ref]$micro)) {
+        return @{ Ok = $false; ExitCode = 0; Version = ""; Base = ""; Reason = "无法解析 Python 版本号：$detail" }
+    }
+    $versionText = "$major.$minor.$micro"
+    if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 11)) {
+        return @{ Ok = $false; ExitCode = 0; Version = $versionText; Base = $parts[3]; Reason = "Python 版本过低（$versionText），构建要求 Python 3.11+。" }
+    }
+    return @{ Ok = $true; ExitCode = 0; Version = $versionText; Base = $parts[3]; Reason = "" }
+}
+
 function Find-Python {
     if ($Python) {
-        if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw "指定的Python不存在：$Python" }
-        return (Resolve-Path -LiteralPath $Python).Path
+        if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw "[1/4] 指定的 Python 不存在：$Python" }
+        $resolved = (Resolve-Path -LiteralPath $Python).Path
+        $check = Test-PythonExecutable $resolved
+        if (-not $check.Ok) { throw "[1/4] 指定的 Python 不可用：$($check.Reason)" }
+        return @{ Path = $resolved; Info = $check }
     }
+    $candidates = @()
     $conda = Join-Path $env:USERPROFILE "miniconda3\python.exe"
-    if (Test-Path -LiteralPath $conda -PathType Leaf) { return $conda }
+    if (Test-Path -LiteralPath $conda -PathType Leaf) { $candidates += $conda }
     $command = Get-Command python.exe -ErrorAction SilentlyContinue
-    if ($command -and $command.Source -notmatch '\\WindowsApps\\') { return $command.Source }
-    throw "未找到构建用Python，请使用build.ps1 -Python 对应的python.exe路径。"
+    if ($command -and $command.Source -notmatch '\\WindowsApps\\') { $candidates += $command.Source }
+    $errors = @()
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        $check = Test-PythonExecutable $candidate
+        if ($check.Ok) { return @{ Path = $candidate; Info = $check } }
+        $errors += "$candidate ($($check.Reason))"
+    }
+    $hint = if ($errors.Count -gt 0) { "已检查的候选均不可用：" + ($errors -join "；") + "。" } else { "" }
+    throw "[1/4] 未找到可用的构建用 Python 3.11+。$hint 请使用 .\build.ps1 -Python 指定有效的 python.exe 路径。"
+}
+
+function Get-ActiveBuildEnvDirectory {
+    $pointer = Join-Path $PSScriptRoot ".build-env-path.txt"
+    $envsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".build-envs")) + [IO.Path]::DirectorySeparatorChar
+    if (Test-Path -LiteralPath $pointer -PathType Leaf) {
+        $relative = (Get-Content -LiteralPath $pointer -Raw).Trim()
+        if ($relative -and -not [IO.Path]::IsPathRooted($relative)) {
+            $resolved = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $relative))
+            if ($resolved.StartsWith($envsRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-Path -LiteralPath $resolved -PathType Container)) {
+                return $resolved
+            }
+        }
+    }
+    $defaultEnv = Join-Path $PSScriptRoot ".build-env"
+    if (Test-Path -LiteralPath $defaultEnv -PathType Container) { return $defaultEnv }
+    return $null
+}
+
+function Prepare-BuildPython {
+    $existingEnv = Get-ActiveBuildEnvDirectory
+    $existingPython = if ($existingEnv) { Join-Path $existingEnv "Scripts\python.exe" } else { "" }
+    $existingCheck = if ($existingEnv) { Test-PythonExecutable $existingPython } else { $null }
+
+    if (-not $Python) {
+        if ($existingEnv) {
+            if ($existingCheck.Ok) {
+                Write-Host "复用已有构建环境（Python $($existingCheck.Version)）：$existingEnv"
+                if (-not $SkipInstall) {
+                    Invoke-Native $existingPython @("-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off",
+                        "-r", (Join-Path $PSScriptRoot "requirements-build.txt"))
+                }
+                return $existingPython
+            }
+            throw "[1/4] 已有构建环境不可用（$existingEnv）：$($existingCheck.Reason)。原环境已保留；请运行 .\build.ps1 -Python `"<可用的python.exe>`" 新建独立构建环境。日志：$logFile"
+        }
+        if ($SkipInstall) {
+            throw "[1/4] 尚未准备构建环境，不能使用 -SkipInstall；请先不带 -SkipInstall 运行一次构建。"
+        }
+        $selected = Find-Python
+        $targetEnv = Join-Path $PSScriptRoot ".build-env"
+        Write-Host "使用 Python $($selected.Info.Version) 创建构建环境：$targetEnv"
+        Invoke-Native $selected.Path @("-m", "venv", $targetEnv)
+        $targetPython = Join-Path $targetEnv "Scripts\python.exe"
+        $verify = Test-PythonExecutable $targetPython
+        if (-not $verify.Ok) { throw "[1/4] 新建构建环境校验失败：$($verify.Reason)" }
+        Invoke-Native $targetPython @("-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off",
+            "-r", (Join-Path $PSScriptRoot "requirements-build.txt"))
+        return $targetPython
+    }
+
+    $requested = Find-Python
+    if ($existingEnv -and $existingCheck.Ok -and
+        ([IO.Path]::GetFullPath($existingCheck.Base) -ieq [IO.Path]::GetFullPath($requested.Info.Base))) {
+        Write-Host "复用匹配的构建环境（Python $($existingCheck.Version)）：$existingEnv"
+        if (-not $SkipInstall) {
+            Invoke-Native $existingPython @("-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off",
+                "-r", (Join-Path $PSScriptRoot "requirements-build.txt"))
+        }
+        return $existingPython
+    }
+    if ($SkipInstall) {
+        throw "[1/4] 指定的 Python 需要新建独立构建环境，不能同时使用 -SkipInstall；原环境已保留，请去掉 -SkipInstall 重试。"
+    }
+    if ($existingEnv) {
+        $relativeEnv = ".build-envs\$batchName"
+        $targetEnv = Join-Path $PSScriptRoot $relativeEnv
+        Write-Host "保留原构建环境（$existingEnv），使用 Python $($requested.Info.Version) 新建隔离环境：$targetEnv"
+    }
+    else {
+        $relativeEnv = ""
+        $targetEnv = Join-Path $PSScriptRoot ".build-env"
+        Write-Host "使用 Python $($requested.Info.Version) 创建构建环境：$targetEnv"
+    }
+    Invoke-Native $requested.Path @("-m", "venv", $targetEnv)
+    $targetPython = Join-Path $targetEnv "Scripts\python.exe"
+    $verify = Test-PythonExecutable $targetPython
+    if (-not $verify.Ok) { throw "[1/4] 新建构建环境校验失败：$($verify.Reason)" }
+    Invoke-Native $targetPython @("-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off",
+        "-r", (Join-Path $PSScriptRoot "requirements-build.txt"))
+    # 依赖安装完成后才切换环境指针；失败时原环境与旧指针保持不变。
+    if ($relativeEnv) {
+        [IO.File]::WriteAllText((Join-Path $PSScriptRoot ".build-env-path.txt"), $relativeEnv, (New-Object Text.UTF8Encoding($false)))
+    }
+    return $targetPython
 }
 
 function Find-Inno {
@@ -89,14 +224,7 @@ function Find-Inno {
 
 try {
     Write-Host "[1/4] 准备独立构建环境"
-    $buildPython = Join-Path $PSScriptRoot ".build-env\Scripts\python.exe"
-    if (-not (Test-Path -LiteralPath $buildPython -PathType Leaf)) {
-        Invoke-Native (Find-Python) @("-m", "venv", (Join-Path $PSScriptRoot ".build-env"))
-    }
-    if (-not $SkipInstall) {
-        Invoke-Native $buildPython @("-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off",
-            "-r", (Join-Path $PSScriptRoot "requirements-build.txt"))
-    }
+    $buildPython = Prepare-BuildPython
     Write-Host "[2/4] 打包GUI和后台执行程序"
     Invoke-Native $buildPython @("-m", "PyInstaller", "--noconfirm", "--distpath", (Join-Path $batchDirectory "dist"),
         "--workpath", (Join-Path $batchDirectory "work"), (Join-Path $PSScriptRoot "desktop.spec"))
