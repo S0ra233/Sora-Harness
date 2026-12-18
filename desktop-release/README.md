@@ -1,15 +1,23 @@
 # Windows安装版与一键构建
 
-双击本目录的`build.cmd`。首轮需联网准备独立Python构建环境和官方Inno Setup便携编译器；已有编译器可通过`-ISCC`指定。构建用Python必须已安装，默认先找当前用户的Miniconda，再找PATH里的Python。成品运行不需要安装Python。
+双击本目录的`build.cmd`。首轮需联网准备独立Python构建环境和官方Inno Setup便携编译器；已有编译器可通过`-ISCC`指定。构建用Python需已安装且版本为3.11+，默认先找当前用户的Miniconda，再找PATH里的Python。成品运行不需要安装Python。
 
 每次输出到`artifacts/时间-编号/`，不删除旧产物。`dist/DesktopHarness/`是完整可运行目录，`installer/DesktopHarness-Setup-0.1.0.exe`是安装包。构建只生成产物，不启动GUI或执行安装包。失败日志位于该批次的`build.log`。
 
 ```powershell
-.\build.ps1 -Python "C:\Python314\python.exe"
+.\build.ps1 -Python "C:\Python312\python.exe"
 .\build.ps1 -Version 0.1.1
 .\build.ps1 -SkipInstall -ISCC "已有编译器目录\ISCC.exe"
 .\build.ps1 -ExeOnly
 ```
+
+## 构建环境校验与故障恢复
+
+从源码构建并运行根目录成品依赖三个独立条件：根目录`DesktopHarness.exe`启动器存在、`desktop-release/current-build.txt`指向的`artifacts/`成品目录完整、以及构建环境所依赖的基础Python可以正常启动。
+
+- **已有环境失效与退出码103**：如果当初创建`.build-env`的基础Python被卸载或移动，`.build-env\Scripts\python.exe`文件仍在，但运行会报退出码`103`。构建脚本在`[1/4]`阶段会先实际启动并校验解释器版本；校验失败时保留原环境不动，直接输出退出码、`build.log`路径和恢复命令。
+- **通过`-Python`切换或恢复环境**：传入`.\build.ps1 -Python "<可用的python.exe>"`后，若当前构建环境失效或其基础Python与所传路径不同，脚本会保留原环境，在`.build-envs/<批次>/`新建隔离环境；待依赖安装完成后才更新`.build-env-path.txt`，后续不带参数构建也会自动复用这个新环境。首次新建环境时不能同时传`-SkipInstall`。
+- **失败批次不破坏旧版本**：任意阶段出错都会保留当前`artifacts/<批次>/build.log`供定位，只有在`DesktopHarness.exe`、`DesktopHarnessWorker.exe`和对应安装包均生成校验后，才会更新`current-build.txt`，此前可用的启动入口和旧成品不受影响。
 
 ## 使用现有配置
 

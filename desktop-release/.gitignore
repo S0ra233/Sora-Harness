@@ -1,5 +1,7 @@
 /artifacts/
 /.build-env/
+/.build-envs/
+/.build-env-path.txt
 /toolchain/
 /cache/
 /current-build.txt
