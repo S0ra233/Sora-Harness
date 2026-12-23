@@ -269,7 +269,9 @@ async def create_text_file(arguments: dict[str, Any], context: ToolContext) -> d
         except FileExistsError as exc:
             raise ToolError("file_exists", "创建时目标已存在，未覆盖。", details=artifacts.references()) from exc
         except OSError as exc:
-            raise ToolError("file_write_error", "创建未确认完成；可能留有部分内容，请核对收据和实际文件。",
+            message = ("创建未确认完成；可能留有部分内容，请核对收据和实际文件。"
+                       if status == "unknown" else "创建目标文件前打开失败，未写入目标。")
+            raise ToolError("file_write_error", message,
                 details={"errno": exc.errno, "winerror": getattr(exc, "winerror", None), **artifacts.references()}) from exc
         finally:
             artifacts.finish_mutation(status)

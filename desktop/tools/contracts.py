@@ -133,6 +133,6 @@ class ToolError(ValueError):
 class ToolExecutionUnknown(RuntimeError):
     """工具副作用无法确认；保留该调用结果，并阻止继续执行后续副作用。"""
 
-    def __init__(self, result) -> None:
-        super().__init__("工具执行结果未知，已停止后续调用，请先核对收据和实际文件。")
+    def __init__(self, result, message: str | None = None) -> None:
+        super().__init__(message or "工具执行结果未知，已停止后续调用，请先核对收据和实际文件。")
         self.tool_result = result
