@@ -51,16 +51,18 @@ class _Connection:
                     except asyncio.CancelledError:
                         if asyncio.current_task().cancelling():
                             if not future.done():
-                                future.set_exception(ToolError("mcp_connection_closed", "MCP连接中断；执行状态未知，未自动重试。"))
+                                future.set_exception(ToolError("mcp_connection_closed", "MCP连接中断；执行状态未知，未自动重试。",
+                                    details={"server_id": self.server.server_id, "remote_tool": name, "dispatched": True, "outcome": "unknown"}))
                             raise
                         if not future.done():
-                            future.set_exception(ToolError("mcp_connection_closed", "MCP调用被服务连接中断，未自动重试。"))
+                            future.set_exception(ToolError("mcp_connection_closed", "MCP调用被服务连接中断，未自动重试。",
+                                details={"server_id": self.server.server_id, "remote_tool": name, "dispatched": True, "outcome": "unknown"}))
                             self.closed = True
                             break
                     except Exception as exc:
                         if not future.done():
                             future.set_exception(ToolError("mcp_call_failed", "MCP调用失败；未自动重试，请先核对服务端是否已经执行。",
-                                details={"server_id": self.server.server_id, "remote_tool": name, "error_type": type(exc).__name__, "outcome": "unknown"}))
+                                details={"server_id": self.server.server_id, "remote_tool": name, "error_type": type(exc).__name__, "dispatched": True, "outcome": "unknown"}))
                         # 未确认的失败不复用连接，不在同一服务上继续发副作用请求。
                         self.closed = True
                         break
@@ -72,32 +74,36 @@ class _Connection:
         except asyncio.CancelledError:
             if not self.ready.done():
                 # SDK内部中断不能被调用者误认为用户按了停止。
-                self.ready.set_exception(ToolError("mcp_connection_closed", "MCP建立连接时中断，其他工具仍可继续。"))
+                self.ready.set_exception(ToolError("mcp_connection_closed", "MCP建立连接时中断，其他工具仍可继续。",
+                    details={"server_id": self.server.server_id, "dispatched": False, "outcome": "not_executed"}))
             if self.pending is not None and not self.pending.done():
-                self.pending.set_exception(ToolError("mcp_connection_closed", "MCP连接中断；服务端执行状态未知，未自动重试。"))
+                self.pending.set_exception(ToolError("mcp_connection_closed", "MCP连接中断；服务端执行状态未知，未自动重试。",
+                    details={"server_id": self.server.server_id, "dispatched": True, "outcome": "unknown"}))
             raise
         except Exception as exc:
-            error = ToolError("mcp_connection_failed", "MCP连接不可用，请检查服务配置；其他工具仍可继续。",
-                              details={"server_id": self.server.server_id, "error_type": type(exc).__name__})
             if not self.ready.done():
-                self.ready.set_exception(error)
+                self.ready.set_exception(ToolError("mcp_connection_failed", "MCP连接不可用，请检查服务配置；其他工具仍可继续。",
+                    details={"server_id": self.server.server_id, "error_type": type(exc).__name__, "dispatched": False, "outcome": "not_executed"}))
             if self.pending is not None and not self.pending.done():
-                self.pending.set_exception(error)
+                self.pending.set_exception(ToolError("mcp_connection_failed", "MCP连接中断；服务端执行状态未知，未自动重试。",
+                    details={"server_id": self.server.server_id, "error_type": type(exc).__name__, "dispatched": True, "outcome": "unknown"}))
         finally:
             self.closed = True
             while not self.queue.empty():
                 pending = self.queue.get_nowait()
                 if pending is not None and not pending[2].done():
-                    pending[2].set_exception(ToolError("mcp_connection_closed", "本轮MCP连接已关闭，未重新执行。"))
+                    pending[2].set_exception(ToolError("mcp_connection_closed", "本轮MCP连接已关闭，未重新执行。",
+                        details={"server_id": self.server.server_id, "remote_tool": pending[0], "dispatched": False, "outcome": "not_executed"}))
 
     async def call(self, tool, arguments):
         live = await asyncio.shield(self.ready)
         actual = live.get(tool["name"])
         if actual != tool:
             raise ToolError("mcp_schema_changed", "MCP工具声明与本轮快照不同，未执行。请在设置中重新同步工具。",
-                            details={"server_id": self.server.server_id, "remote_tool": tool["name"]})
+                            details={"server_id": self.server.server_id, "remote_tool": tool["name"], "dispatched": False, "outcome": "not_executed"})
         if self.closed or self.worker.done():
-            raise ToolError("mcp_connection_closed", "本轮MCP连接已关闭，未重新执行。")
+            raise ToolError("mcp_connection_closed", "本轮MCP连接已关闭，未重新执行。",
+                            details={"server_id": self.server.server_id, "remote_tool": tool["name"], "dispatched": False, "outcome": "not_executed"})
         future = asyncio.get_running_loop().create_future()
         self.queue.put_nowait((tool["name"], arguments, future))
         return await future
@@ -119,7 +125,8 @@ class McpPool:
 
     async def call(self, server_id, tool, arguments):
         if server_id not in self.servers:
-            raise ToolError("mcp_not_enabled", "本轮未启用此MCP服务。")
+            raise ToolError("mcp_not_enabled", "本轮未启用此MCP服务。",
+                            details={"server_id": server_id, "remote_tool": tool["name"], "dispatched": False, "outcome": "not_executed"})
         connection = self.connections.get(server_id)
         if connection is None:
             connection = self.connections[server_id] = _Connection(self.servers[server_id])

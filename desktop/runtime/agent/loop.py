@@ -281,7 +281,7 @@ class AgentLoop:
         )
         if on_checkpoint is not None:
             on_checkpoint(AgentCheckpoint("tool_finished", number, asdict(execution)))
-        self._notify(on_event, AgentEvent("tool_finished", number, call=call, result=execution.result))
+        self._notify(on_event, AgentEvent("tool_finished", number, call=call, result=execution.result, tool_status=execution.status))
         if failure is not None:
             raise failure
         await asyncio.sleep(0)

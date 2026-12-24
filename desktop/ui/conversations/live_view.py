@@ -187,7 +187,7 @@ class LiveRunView:
             self._tools[event.call.call_id] = LiveTool(event.step, deepcopy(event.call), "running")
         elif event.kind == "tool_finished" and event.call is not None and event.result is not None:
             previous = self._tools.get(event.call.call_id)
-            phase = "succeeded" if not event.result.is_error else "failed" if previous else "rejected"
+            phase = event.tool_status or ("succeeded" if not event.result.is_error else "failed" if previous else "rejected")
             self._tools[event.call.call_id] = LiveTool(event.step, deepcopy(event.call), phase, deepcopy(event.result))
 
     def snapshot(self) -> LiveSnapshot:
