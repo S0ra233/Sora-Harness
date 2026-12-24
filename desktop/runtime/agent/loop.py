@@ -134,7 +134,10 @@ class AgentLoop:
                 last = result.steps[-1]
                 if last.completion_status == "requesting":
                     last.completion_status = "failed"
-                self._settle_pending(last, "execution_error", "运行发生内部错误，该调用没有可确认的成功结果。")
+                if isinstance(exc, ToolExecutionUnknown):
+                    self._settle_pending(last, "previous_tool_unknown", "前序工具执行结果未确认，本调用未执行。")
+                else:
+                    self._settle_pending(last, "execution_error", "运行发生内部错误，该调用没有可确认的成功结果。")
             return result
 
     async def _request_step(
@@ -278,7 +281,7 @@ class AgentLoop:
         )
         if on_checkpoint is not None:
             on_checkpoint(AgentCheckpoint("tool_finished", number, asdict(execution)))
-        self._notify(on_event, AgentEvent("tool_finished", number, call=call, result=execution.result))
+        self._notify(on_event, AgentEvent("tool_finished", number, call=call, result=execution.result, tool_status=execution.status))
         if failure is not None:
             raise failure
         await asyncio.sleep(0)

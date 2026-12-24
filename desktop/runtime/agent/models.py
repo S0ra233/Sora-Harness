@@ -157,6 +157,7 @@ class AgentEvent:
     reasoning_blocks: tuple[ReasoningBlock, ...] = ()
     reasoning_active: bool | None = None
     input_ids: tuple[str, ...] = ()
+    tool_status: str | None = None
 
 
 AgentEventSink = Callable[[AgentEvent], None]

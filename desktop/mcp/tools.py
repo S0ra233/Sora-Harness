@@ -16,7 +16,16 @@ async def _execute(server_id, tool, arguments, context):
     artifacts = ToolArtifacts(context, tool_name(server_id, tool["name"]), server_id=server_id, remote_tool=tool["name"])
     try:
         raw = await context.mcp.call(server_id, tool, arguments)
-    except (ToolError, asyncio.CancelledError):
+    except ToolError as exc:
+        # 只有连接层明确确认尚未向SDK派发时才记not_applied；其余保守按副作用未知阻断后续写入。
+        dispatched = (exc.details or {}).get("dispatched")
+        if dispatched is False:
+            artifacts.finish_mutation("not_applied", outcome="not_executed", dispatched=False)
+        else:
+            extra = {"dispatched": True} if dispatched is True else {}
+            artifacts.finish_mutation("interrupted", outcome="unknown", **extra)
+        raise
+    except asyncio.CancelledError:
         artifacts.finish_mutation("interrupted", outcome="unknown")
         raise
     content = raw.model_dump(mode="json", by_alias=True, exclude_none=True)

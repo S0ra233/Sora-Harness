@@ -11,6 +11,9 @@ from ..llm.messages import ToolCall, ToolResult, ToolSchema
 from .contracts import ToolContext, ToolDefinition, ToolError, ToolExecutionUnknown
 from .artifacts import ToolArtifacts
 
+# 副作用已开始但结果未确认的终态，须阻断同批后续修改调用。
+_UNKNOWN_MUTATION_STATUSES = frozenset({"unknown", "interrupted", "timed_out"})
+
 
 class ToolRegistrationError(ValueError):
     """登记冲突必须报告，不能用后来的实现覆盖已有能力。"""
@@ -129,8 +132,10 @@ class ToolRegistry:
                 return self._extension_error(call, context, definition, TypeError("工具错误详情须为JSON对象。"))
             evidence = {**details, **(exc.details or {})}
             result = self._result(call, context, definition, error={"code": exc.code, "message": str(exc), "details": evidence})
-            if entered and definition.execution_class != "read" and evidence.get("mutation_status") == "interrupted":
-                raise ToolExecutionUnknown(result) from exc
+            mutation_status = details.get("mutation_status") if details.get("mutation_status") in _UNKNOWN_MUTATION_STATUSES else evidence.get("mutation_status")
+            if entered and definition.execution_class != "read" and mutation_status in _UNKNOWN_MUTATION_STATUSES:
+                message = "命令执行超时且副作用未确认，已停止后续调用，请先核对输出、收据和实际文件。" if mutation_status == "timed_out" else None
+                raise ToolExecutionUnknown(result, message) from exc
             return result
         except (TimeoutError, OSError) as exc:
             timed_out = isinstance(exc, TimeoutError)
