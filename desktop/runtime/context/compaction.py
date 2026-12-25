@@ -32,6 +32,28 @@ if TYPE_CHECKING:
 DEFAULT_SUMMARY_INSTRUCTIONS = "为后续继续对话生成简洁摘要，保留必要事实、最新约定和未完成事项；区分事实与推测。"
 
 
+def compactable_turn_limit(conversation) -> int:
+    """返回可纳入摘要的已结束轮次上限；待续接目标及其祖先链受保护。"""
+    turns = tuple(turn for turn in conversation.turns if turn.finished_at is not None)
+    limit = len(turns)
+    active = conversation.active_turn
+    if active is not None:
+        anchor = active.resumed_from_run_id
+    else:
+        resumable = conversation.resumable_turn
+        anchor = resumable.run_id if resumable is not None else None
+    if not anchor:
+        return limit
+    protected = {anchor}
+    for index in range(len(turns) - 1, -1, -1):
+        turn = turns[index]
+        if turn.run_id in protected:
+            limit = min(limit, index)
+            if turn.resumed_from_run_id:
+                protected.add(turn.resumed_from_run_id)
+    return limit
+
+
 class CompactionError(ProviderError):
     """预算或摘要失败是可解释的运行错误，不自动重发请求。"""
 
@@ -146,7 +168,8 @@ class ConversationCompactor:
 
         previous = self.journal.conversation.latest_compaction
         covered = previous.covered_turns if previous else 0
-        if len(self.turns) <= covered:
+        protected_limit = compactable_turn_limit(self.journal.conversation)
+        if len(self.turns) <= covered or protected_limit <= covered:
             return None
         start = self.history_start
         if (start < len(request.messages) and isinstance(request.messages[start], ModelMessage)
@@ -173,18 +196,10 @@ class ConversationCompactor:
                 break
             retained += size
             target -= 1
-        active = self.journal.conversation.active_turn
-        if active is not None and active.resumed_from_run_id:
-            # 暂停目标和它的续接链作为保护尾部，旧工具批次不能被摘要拆走。
-            protected = {active.resumed_from_run_id}
-            for index in range(len(self.turns) - 1, -1, -1):
-                turn = self.turns[index]
-                if turn.run_id in protected and index >= covered:
-                    target = min(target, index)
-                    if turn.resumed_from_run_id:
-                        protected.add(turn.resumed_from_run_id)
-            if target <= covered:
-                return None
+        # 暂停目标和它的续接链作为保护尾部，旧工具批次不能被摘要拆走。
+        target = min(target, protected_limit)
+        if target <= covered:
+            return None
         # 暂停续接链不可拆；不能因保护尾部而悄悄超过本次压缩目标。
         tail_tokens = sum(estimate_message_tokens(message)
                           for message in request.messages[boundaries[target - covered]:boundaries[-1]])
@@ -293,6 +308,10 @@ class ConversationCompactor:
             if trigger == "budget" and budget is not None and before <= budget:
                 # 触发线是软阈值；没有可压缩旧轮次但尚在预算内时继续，不反复生成摘要。
                 return request
+            previous = self.journal.conversation.latest_compaction
+            covered = previous.covered_turns if previous else 0
+            if len(self.turns) > covered and compactable_turn_limit(self.journal.conversation) <= covered:
+                raise CompactionError("当前仅剩待继续的暂停轮次，没有更早的已完成历史可压缩；原摘要与历史保留。")
             raise CompactionError("没有可压缩的已结束旧轮次；超过预算时请减少当前输入或调整窗口，不能靠重复摘要解决。")
         start, end, target = region
         source = request.messages[start:end]

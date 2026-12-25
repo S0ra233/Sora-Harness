@@ -18,6 +18,7 @@ from ...llm.diagnostics import RequestRecordNotice
 from ...environment import EnvironmentCheck, EnvironmentSnapshot
 from ...tools.catalog import DEFAULT_WORK_TOOLS
 from ...runtime.agent.models import AgentEvent, AgentResult, CompactionStatus
+from ...runtime.context.compaction import compactable_turn_limit
 from ...runtime.runs import exception_diagnostics
 from ...runtime.conversations import CompactionRecord, CompactionSaveError, Conversation, ConversationSaveError, ConversationSettings, TurnOptions
 from ...runtime.conversations.models import ConversationInput
@@ -461,8 +462,11 @@ class ConversationController(QObject):
             return "请先处理草稿或选项读取／保存错误。"
         ended = sum(turn.finished_at is not None for turn in self.conversation.turns)
         previous = self.conversation.latest_compaction
-        if ended <= (previous.covered_turns if previous is not None else 0):
+        covered = previous.covered_turns if previous is not None else 0
+        if ended <= covered:
             return "没有新的已结束历史可压缩。"
+        if compactable_turn_limit(self.conversation) <= covered:
+            return "当前仅剩待继续的暂停轮次，没有更早的已完成历史可压缩。"
         return None
 
     def compact(self) -> str:
