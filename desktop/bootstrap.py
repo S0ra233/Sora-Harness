@@ -77,6 +77,7 @@ def create_runtime(
         # 插件以default_profiles显式贡献工作默认项；子Agent管理工具没有该标记。
         extension_plugin_ids=frozenset(item.plugin_id for item in catalog.descriptors
                                       if item.create_tools is not None and item.plugin_id in enabled_plugins),
+        attachments=attachments,
     )
 
 

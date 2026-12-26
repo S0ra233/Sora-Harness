@@ -824,8 +824,16 @@ class ConversationController(QObject):
         elif event.kind == "failed":
             if isinstance(event.data, (ConversationSaveError, CompactionSaveError)):
                 self._save_error = event.data
-            self._set_state(phase="save_failed" if self._save_error is not None else "failed",
-                            result=getattr(event.data, "result", None), error=event.error, diagnostics=event.diagnostics)
+            changes = dict(phase="save_failed" if self._save_error is not None else "failed",
+                           result=getattr(event.data, "result", None), error=event.error, diagnostics=event.diagnostics)
+            if self._save_error is None:
+                if kind == "resume":
+                    changes["inputs"] = tuple(item for item in self.state.inputs if item.input_id != event.operation_id)
+                if self._submitted is not None and self._submitted[0] == event.operation_id:
+                    self._submitted = None
+                if self._draft_submission == event.operation_id:
+                    self._draft_submission = None
+            self._set_state(**changes)
         if event.kind in {"completed", "cancelled", "failed"}:
             phase = "completed" if self.state.phase == "idle" else self.state.phase
             self.tasks.update_phase(event.operation_id, phase)

@@ -46,6 +46,7 @@ class Runtime:
         skills=None,
         mcp_servers=(),
         extension_plugin_ids=frozenset(),
+        attachments=None,
     ) -> None:
         self._registry = registry
         self._context = context
@@ -58,6 +59,7 @@ class Runtime:
         self._enabled_plugins = enabled_plugins
         self.mcp_servers = tuple(mcp_servers)
         self._extension_plugin_ids = extension_plugin_ids
+        self.attachments = attachments
         if skills is None:
             from ..application.skills import SkillService
             skills = SkillService(LocalPaths.default().skills, enabled_plugins=enabled_plugins)

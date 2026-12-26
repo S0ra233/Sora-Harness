@@ -20,7 +20,7 @@ from ..runs import exception_diagnostics
 from ..context.compaction import ConversationCompactor, recover_compaction
 from ..context.budget import effective_window
 from ...llm.model_catalog import ModelTarget
-from .history import build_history, interrupted_result
+from .history import build_history, interrupted_result, turn_messages
 from .models import CompactionRecord, Conversation, ConversationInput, ConversationSettings, TurnOptions
 from .control import ConversationControl
 from .store import ConversationJournal, ConversationStore
@@ -43,6 +43,30 @@ class CompactionSaveError(OSError):
     def __init__(self, conversation_id: str, compaction_id: str | None, pending: dict | None) -> None:
         super().__init__(f"会话 {conversation_id} 的摘要保存未确认；请仅重试保存，不重新请求摘要。")
         self.conversation_id, self.compaction_id, self.pending = conversation_id, compaction_id, pending
+
+
+def _effective_image_messages(
+    conversation: Conversation, origins: set[str], *, include_follow_up: bool = False,
+) -> list[ModelMessage]:
+    """收集未压缩有效历史与当前待发输入，供接收新消息前合并核对图片上限。"""
+    compacted = conversation.latest_compaction
+    start = compacted.covered_turns if compacted is not None else 0
+    messages: list[ModelMessage] = []
+    by_id = {item.input_id: item.message for item in conversation.inputs}
+    for turn in conversation.turns[start:]:
+        if turn.finished_at is not None:
+            messages.extend(item for item in turn_messages(turn, conversation.inputs) if isinstance(item, ModelMessage))
+            continue
+        if turn.user is not None:
+            messages.append(turn.user)
+        for step in turn.steps:
+            if step.assistant is not None or any(event.phase == "started" for event in step.attempts):
+                messages.extend(by_id[identifier] for identifier in step.input_ids)
+        messages.extend(by_id[identifier] for identifier in turn.retained_input_ids)
+    messages.extend(item.message for item in conversation.pending_inputs("steer") if item.origin_run_id in origins)
+    if include_follow_up:
+        messages.extend(item.message for item in conversation.pending_inputs("follow_up"))
+    return messages
 
 
 class ConversationService:
@@ -302,12 +326,12 @@ class ConversationService:
         if regeneration_inputs is not None:
             regeneration_notice = "[程序重新执行事实] 用户选择重新执行原目标。旧工具产生的文件和命令效果仍存在；本轮会生成新的调用，请按当前实际状态执行，不假定文件已回档。"
             messages.append(ModelMessage("user", regeneration_notice))
-        if resumed_input is not None:
-            validate_image_input(ModelRequest([resumed_input]), self._config)
         if continuation:
             messages.append(ModelMessage("user", continuation))
         request = ModelRequest(messages, settings.temperature, settings.max_output_tokens, reasoning_effort=options.reasoning_effort)
-        validate_image_input(request, self._config)
+        pending_steers = [item.message for item in conversation.pending_inputs("steer") if item.origin_run_id in origins]
+        image_messages = [*messages, *pending_steers, *(regeneration_inputs or []), *([resumed_input] if resumed_input is not None else [])]
+        validate_image_input(ModelRequest(image_messages), self._config, store=self._runtime.attachments)
         limits = limits if limits is not None else settings.limits
         first_compaction = len(conversation.compactions)
         policy = replace(settings.context_policy, context_window=effective_window(self._config.context_window, settings.context_policy.context_window))
@@ -381,7 +405,9 @@ class ConversationService:
                 target_config = item.options.model_target.config if item.options is not None and item.options.model_target is not None else self._config
                 if item.options is not None:
                     item.options.validate(settings)
-                validate_image_input(ModelRequest([item.message]), target_config)
+                if item.kind == "follow_up" or any(isinstance(part, ImageContent) for part in item.message.content):
+                    combined = [*_effective_image_messages(conversation, origins, include_follow_up=item.kind == "follow_up"), item.message]
+                    validate_image_input(ModelRequest(combined), target_config, store=self._runtime.attachments)
             except ProviderError as exc:
                 # 收件能力错误只拒绝这条输入，不让回调异常吞掉确认或终止原目标。
                 raise ValueError(str(exc)) from exc
