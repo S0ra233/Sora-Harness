@@ -3,9 +3,14 @@ from pathlib import Path
 from dataclasses import replace
 
 from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QSizePolicy, QVBoxLayout,
+)
 
 from .. import _load_snapshot
+from ..reading_search import SEARCH_PAGE_SIZE, SearchHit, SearchPage, SearchQuery, search_reading_index
 from .parallel_text import ParallelTextView, scene_pairs
 from ....ui.common.background_read import BackgroundRead
 from ....ui.common.buttons import MotionButton
@@ -26,13 +31,23 @@ class TranslationContentPage(WhiteSurface):
         self._snapshot = None
         self._dirty = True
         self._generation = 0
+        self._snapshot_version = 0
+        self._query_version = 0
         self._reading = None
         self._scene_id = None
         self._pending_scene = None
+        self._search_running = None
+        self._pending_search = None
+        self._search_page: SearchPage | None = None
+        self._search_offset = 0
         self._job = BackgroundRead(self)
         self._job.completed.connect(self._received)
         self._job.failed.connect(self._failed)
         self._job.settled.connect(self._settled)
+        self._search_job = BackgroundRead(self)
+        self._search_job.completed.connect(self._search_received)
+        self._search_job.failed.connect(self._search_failed)
+        self._search_job.settled.connect(self._search_settled)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -54,12 +69,15 @@ class TranslationContentPage(WhiteSurface):
         self.scene.setMinimumContentsLength(4)
         self.scene.hide()
         self.scene.currentIndexChanged.connect(self._show_scene)
+        self._search_button = IconButton("search", "搜索译文 (Ctrl+F)", self)
+        self._search_button.clicked.connect(self._toggle_search)
         self._more = IconButton("more", "翻译项目操作", self)
         self._more.clicked.connect(self._toggle_menu)
         self._expand = IconButton("expand", "展开或还原窗口", self)
         self._expand.clicked.connect(self._toggle_expanded)
         row.addWidget(self.scene, 1)
         row.addStretch(1)
+        row.addWidget(self._search_button)
         row.addWidget(self._more)
         row.addWidget(self._expand)
         layout.addLayout(row)
@@ -69,9 +87,18 @@ class TranslationContentPage(WhiteSurface):
         self._notice.setStyleSheet(f"color: {theme.ERROR}; padding: 4px 18px 8px;")
         self._notice.hide()
         layout.addWidget(self._notice)
+        self._search_panel = self._build_search_panel()
+        self._search_panel.hide()
+        layout.addWidget(self._search_panel)
         self.reader = ParallelTextView(self)
         self.reader.setAccessibleName("左侧原文，右侧译文")
         layout.addWidget(self.reader, 1)
+        open_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        open_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        open_shortcut.activated.connect(self.open_search)
+        close_shortcut = QShortcut(QKeySequence("Esc"), self._search_panel)
+        close_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        close_shortcut.activated.connect(self.close_search)
         self._menu = CardPopup(self._more, "translationMenu")
         self._menu.bind_toggle(self._toggle_menu)
         menu = QVBoxLayout(self._menu)
@@ -91,7 +118,362 @@ class TranslationContentPage(WhiteSurface):
         self._timer.setSingleShot(True)
         self._timer.setInterval(160)
         self._timer.timeout.connect(self.refresh)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._run_search)
         self._set_empty()
+
+    def _build_search_panel(self) -> QFrame:
+        panel = QFrame(self)
+        panel.setObjectName("translationSearchPanel")
+        panel.setStyleSheet(f"""
+            QFrame#translationSearchPanel {{
+                background: {theme.SIDEBAR};
+                border-top: 1px solid {theme.BORDER};
+                border-bottom: 1px solid {theme.BORDER};
+            }}
+            QFrame#translationSearchPanel QLineEdit {{
+                background: {theme.BACKGROUND};
+                color: {theme.TEXT};
+                border: 1px solid {theme.CONTROL_BORDER};
+                border-radius: 7px;
+                padding: 5px 8px;
+                selection-background-color: {theme.TEXT_SELECTION};
+                selection-color: {theme.TEXT};
+            }}
+            QFrame#translationSearchPanel QListWidget {{
+                background: {theme.BACKGROUND};
+                color: {theme.TEXT};
+                border: 1px solid {theme.BORDER};
+                border-radius: 8px;
+                outline: none;
+            }}
+            QFrame#translationSearchPanel QListWidget::item {{
+                padding: 6px 10px;
+                border-bottom: 1px solid {theme.BORDER};
+            }}
+            QFrame#translationSearchPanel QListWidget::item:hover {{
+                background: {theme.HOVER};
+            }}
+            QFrame#translationSearchPanel QListWidget::item:selected {{
+                background: {theme.USER_MESSAGE};
+                color: {theme.TEXT};
+            }}
+        """)
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(16, 10, 12, 10)
+        box.setSpacing(8)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8)
+        self.search_input = QLineEdit(panel)
+        self.search_input.setPlaceholderText("搜索原文、译文或人名…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(self._on_search_filter_changed)
+        self.search_scope = ClickComboBox(panel, compact=True)
+        self.search_scope.setAccessibleName("搜索范围")
+        self.search_scope.addItem("原文和译文", "all")
+        self.search_scope.addItem("仅原文", "source")
+        self.search_scope.addItem("仅译文", "translation")
+        self.search_scope.currentIndexChanged.connect(self._on_search_filter_changed)
+        self.needs_human = QCheckBox("待复核", panel)
+        self.needs_human.toggled.connect(self._on_search_filter_changed)
+        close_button = IconButton("close", "关闭搜索", panel)
+        close_button.clicked.connect(self.close_search)
+        controls.addWidget(self.search_input, 1)
+        controls.addWidget(self.search_scope)
+        controls.addWidget(self.needs_human)
+        controls.addWidget(close_button)
+        box.addLayout(controls)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(6)
+        self.search_status = QLabel("输入关键词或勾选待复核开始检索", panel)
+        self.search_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.search_status.setStyleSheet(f"color: {theme.MUTED}; font-size: 12px;")
+        self.search_prev = MotionButton("上一页", variant="ghost", size="small")
+        self.search_prev.setEnabled(False)
+        self.search_prev.clicked.connect(self._previous_search_page)
+        self.search_next = MotionButton("下一页", variant="ghost", size="small")
+        self.search_next.setEnabled(False)
+        self.search_next.clicked.connect(self._next_search_page)
+        footer.addWidget(self.search_status, 1)
+        footer.addWidget(self.search_prev)
+        footer.addWidget(self.search_next)
+        box.addLayout(footer)
+
+        self.search_results = QListWidget(panel)
+        self.search_results.setAccessibleName("搜索命中结果")
+        self.search_results.setMaximumHeight(220)
+        self.search_results.itemClicked.connect(self._on_hit_item_activated)
+        self.search_results.itemActivated.connect(self._on_hit_item_activated)
+        self.search_results.hide()
+        box.addWidget(self.search_results)
+        return panel
+
+    def _toggle_search(self) -> None:
+        if self._search_panel.isVisible():
+            self.close_search()
+        else:
+            self.open_search()
+
+    def open_search(self) -> None:
+        self._search_panel.show()
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+        if self._snapshot is not None and self._current_query().active:
+            if (
+                self._search_page is None
+                or self._search_page.work_dir != str(self._snapshot.work_dir)
+                or self._search_page.snapshot_version != self._snapshot_version
+            ):
+                self._search_offset = 0
+                self._query_version += 1
+                self._run_search()
+
+    def close_search(self) -> None:
+        self._search_timer.stop()
+        self._pending_search = None
+        self._query_version += 1
+        self._search_panel.hide()
+        self.reader.clear_located()
+
+    def _current_query(self) -> SearchQuery:
+        scope = self.search_scope.currentData() or "all"
+        return SearchQuery(
+            text=self.search_input.text(),
+            scope=scope,
+            needs_human_only=self.needs_human.isChecked(),
+            page_size=SEARCH_PAGE_SIZE,
+        )
+
+    def _invalidate_search(self) -> None:
+        """项目切换或快照刷新后作废旧游标与旧命中，不把旧页码沿用到新快照。"""
+        self._search_timer.stop()
+        self._pending_search = None
+        self._search_page = None
+        self._search_offset = 0
+        self._query_version += 1
+        self.search_results.clear()
+        self.search_results.hide()
+        self.search_prev.setEnabled(False)
+        self.search_next.setEnabled(False)
+        if self._snapshot is None:
+            self.search_status.setText("请先打开翻译项目")
+        elif self._current_query().active:
+            self.search_status.setText("检索中…")
+        else:
+            self.search_status.setText("输入关键词或勾选待复核开始检索")
+
+    def _on_search_text_changed(self, _text: str) -> None:
+        self._search_offset = 0
+        self._query_version += 1
+        self._pending_search = None
+        self.search_prev.setEnabled(False)
+        self.search_next.setEnabled(False)
+        if not self._current_query().active:
+            self._search_timer.stop()
+            self._search_page = None
+            self.search_results.clear()
+            self.search_results.hide()
+            self.search_status.setText("输入关键词或勾选待复核开始检索")
+            return
+        if self._snapshot is None:
+            self.search_status.setText("请先打开翻译项目")
+            return
+        self.search_status.setText("查找中…")
+        self._search_timer.start()
+
+    def _on_search_filter_changed(self, *_args) -> None:
+        self._search_timer.stop()
+        self._search_offset = 0
+        self._query_version += 1
+        self._pending_search = None
+        self.search_prev.setEnabled(False)
+        self.search_next.setEnabled(False)
+        self._run_search()
+
+    def _previous_search_page(self) -> None:
+        page = self._search_page
+        if (
+            page is None
+            or self._snapshot is None
+            or not page.has_previous
+            or page.previous_offset is None
+            or page.work_dir != str(self._snapshot.work_dir)
+            or page.snapshot_version != self._snapshot_version
+        ):
+            return
+        self._search_offset = page.previous_offset
+        self._query_version += 1
+        self._run_search()
+
+    def _next_search_page(self) -> None:
+        page = self._search_page
+        if (
+            page is None
+            or self._snapshot is None
+            or not page.has_next
+            or page.next_offset is None
+            or page.work_dir != str(self._snapshot.work_dir)
+            or page.snapshot_version != self._snapshot_version
+        ):
+            return
+        self._search_offset = page.next_offset
+        self._query_version += 1
+        self._run_search()
+
+    def _run_search(self) -> None:
+        self._search_timer.stop()
+        query = self._current_query()
+        if not query.active:
+            self._pending_search = None
+            self._search_page = None
+            self.search_results.clear()
+            self.search_results.hide()
+            self.search_prev.setEnabled(False)
+            self.search_next.setEnabled(False)
+            self.search_status.setText("输入关键词或勾选待复核开始检索")
+            return
+        if self._snapshot is None or self._pending_root not in {None, self._root}:
+            self._pending_search = None
+            self.search_status.setText("正在等待项目加载…")
+            return
+        request = (self._root, self._snapshot_version, self._query_version, self._snapshot, query, self._search_offset)
+        if self._search_job.worker is not None:
+            # 后台正在执行较早查询时只保留最新条件，等前一次退出后再合并执行。
+            self._pending_search = request
+            self.search_status.setText("查找中…")
+            return
+        self._start_search(request)
+
+    def _start_search(self, request) -> None:
+        root, snapshot_version, query_version, snapshot, query, offset = request
+        self._pending_search = None
+        self._search_running = (root, snapshot_version, query_version)
+        self.search_status.setText("查找中…")
+        self.search_prev.setEnabled(False)
+        self.search_next.setEnabled(False)
+
+        def run():
+            reading = snapshot.ensure_reading_index()
+            return search_reading_index(
+                reading,
+                query,
+                offset=offset,
+                snapshot_version=snapshot_version,
+                query_version=query_version,
+            )
+
+        self._search_job.start(run)
+
+    def _search_received(self, page: SearchPage) -> None:
+        if (
+            self._snapshot is None
+            or self._pending_root not in {None, self._root}
+            or page.work_dir != str(self._snapshot.work_dir)
+            or page.snapshot_version != self._snapshot_version
+            or page.query_version != self._query_version
+        ):
+            return
+        self._search_page = page
+        self.search_results.clear()
+        if not page.hits:
+            self.search_results.hide()
+            self.search_prev.setEnabled(page.has_previous)
+            self.search_next.setEnabled(False)
+            self.search_status.setText("没有找到匹配内容")
+            return
+        for hit in page.hits:
+            item = QListWidgetItem(self._format_hit_label(hit))
+            item.setData(Qt.ItemDataRole.UserRole, hit)
+            self.search_results.addItem(item)
+        self.search_results.show()
+        self.search_results.scrollToTop()
+        start = page.offset + 1
+        end = page.offset + len(page.hits)
+        total_pages = max(1, (page.total + page.page_size - 1) // page.page_size)
+        current_page = (page.offset // page.page_size) + 1
+        self.search_status.setText(f"共 {page.total} 处 · 第 {current_page} / {total_pages} 页（{start}–{end}）")
+        self.search_prev.setEnabled(page.has_previous)
+        self.search_next.setEnabled(page.has_next)
+
+    def _search_failed(self, message: str) -> None:
+        if (
+            self._pending_root not in {None, self._root}
+            or self._search_running != (self._root, self._snapshot_version, self._query_version)
+        ):
+            return
+        self.search_status.setText(f"检索失败：{message}")
+        self.search_prev.setEnabled(False)
+        self.search_next.setEnabled(False)
+
+    def _search_settled(self) -> None:
+        self._search_running = None
+        pending = self._pending_search
+        self._pending_search = None
+        if pending is None:
+            return
+        root, snapshot_version, query_version, *_ = pending
+        if (
+            self._snapshot is not None
+            and self._pending_root in {None, self._root}
+            and (root, snapshot_version, query_version) == (self._root, self._snapshot_version, self._query_version)
+        ):
+            self._start_search(pending)
+
+    @staticmethod
+    def _format_hit_label(hit: SearchHit) -> str:
+        tags = [hit.scene_title]
+        if hit.folded_speaker:
+            tags.append("人名")
+        if hit.status == "NEEDS_HUMAN":
+            tags.append("待复核")
+        source = " ".join(hit.source.splitlines()).strip()
+        translation = " ".join(hit.translation.splitlines()).strip() or "（未译）"
+        if len(source) > 72:
+            source = source[:72] + "…"
+        if len(translation) > 72:
+            translation = translation[:72] + "…"
+        return f"[{' · '.join(tags)}]\n{source}\n{translation}"
+
+    def _on_hit_item_activated(self, item: QListWidgetItem) -> None:
+        hit = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(hit, SearchHit):
+            self.locate_hit(hit)
+
+    def locate_hit(self, hit: SearchHit) -> bool:
+        """按命中携带的项目、快照版本、Scene 与显示行身份跳转，不凭文本猜测。"""
+        if (
+            self._snapshot is None
+            or self._pending_root not in {None, self._root}
+            or hit.work_dir != str(self._snapshot.work_dir)
+            or hit.snapshot_version != self._snapshot_version
+        ):
+            self.search_status.setText("项目内容已变化，请按最新结果定位")
+            if self._snapshot is not None and self._current_query().active:
+                self._search_offset = 0
+                self._query_version += 1
+                self._run_search()
+            return False
+        reading = self._snapshot.ensure_reading_index()
+        location = reading.locate_task(hit.task_id)
+        target_scene = location.scene_id if location is not None else hit.scene_id
+        target_row_key = location.row_key if location is not None else hit.row_key
+        index = self.scene.findData(target_scene)
+        if index < 0:
+            self.search_status.setText("目标场景已不在当前项目中")
+            return False
+        if self.scene.currentIndex() != index:
+            self.scene.setCurrentIndex(index)
+        located = self.reader.locate_row(target_row_key)
+        if not located:
+            self.search_status.setText("目标段落在当前场景中未找到")
+        return located
 
     @staticmethod
     def _workspace_project(workspace):
@@ -107,12 +489,15 @@ class TranslationContentPage(WhiteSurface):
         if changed:
             # 显式在另一对话打开页面才切换；独立窗口不跟随普通聊天导航。
             self._generation += 1
+            self._snapshot_version += 1
             self._root = self._pending_root = None
             self._snapshot = None
             self._scene_id = self._pending_scene = None
             self.scene.clear()
+            self.reader.clear_located()
             self.reader.set_pairs(())
             self._notice.hide()
+            self._invalidate_search()
         self._context = context
         if context.resource_id is not None:
             if not context.workspace:
@@ -152,6 +537,9 @@ class TranslationContentPage(WhiteSurface):
 
     def _request_project(self, root, scene_id=None):
         self._generation += 1
+        if root != self._root:
+            self._snapshot_version += 1
+            self._invalidate_search()
         self._pending_root = root
         self._pending_scene = scene_id
         self._notice.hide()
@@ -161,7 +549,7 @@ class TranslationContentPage(WhiteSurface):
             self.refresh()
 
     def close_block(self):
-        return self._job.close_block()
+        return self._job.close_block() or self._search_job.close_block()
 
     def invalidate(self, root):
         # 主运行的工作区可包含翻译项目；审核后成功提交沿原exclusive通知刷新。
@@ -180,6 +568,7 @@ class TranslationContentPage(WhiteSurface):
 
     def hideEvent(self, event):
         self._timer.stop()
+        self._search_timer.stop()
         self._menu.hide()
         super().hideEvent(event)
 
@@ -244,8 +633,10 @@ class TranslationContentPage(WhiteSurface):
         self._root = root
         self._pending_root = None
         self._pending_scene = None
+        self._snapshot_version += 1
         if changed:
             self._scene_id = None
+            self.reader.clear_located()
         self._snapshot = snapshot
         self._notice.hide()
         self.scene.blockSignals(True)
@@ -258,6 +649,9 @@ class TranslationContentPage(WhiteSurface):
         self.scene.setEnabled(bool(self.scene.count()))
         self.scene.setVisible(bool(self.scene.count()))
         self._show_scene()
+        self._invalidate_search()
+        if self._search_panel.isVisible() and self._current_query().active:
+            self._run_search()
 
     def _failed(self, message):
         if self._reading != (self._generation, self._pending_root or self._root):
