@@ -1,9 +1,10 @@
 """翻译插件的业务入口；调用现有 Core，不依赖桌面控件。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ...runtime.contracts import ExecutionContext, Plugin
+from .reading_index import ReadingIndex
 
 
 @dataclass
@@ -14,6 +15,13 @@ class ProjectSnapshot:
     manifest: dict[str, Any]
     entries: list[dict[str, Any]]
     tasks: list[dict[str, Any]]
+    reading: ReadingIndex | None = field(default=None, repr=False, compare=False)
+
+    def ensure_reading_index(self) -> ReadingIndex:
+        """在同一快照内只构建一次只读索引，供后台加载、切场景与搜索共用。"""
+        if self.reading is None:
+            self.reading = ReadingIndex.build(self)
+        return self.reading
 
 
 @dataclass

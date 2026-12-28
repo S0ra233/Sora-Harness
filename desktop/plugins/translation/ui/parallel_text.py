@@ -1,5 +1,4 @@
 """连续的双栏阅读；段落只在视口附近创建，任务身份不成为可见卡片。"""
-from dataclasses import dataclass
 from math import ceil
 from time import perf_counter
 
@@ -10,6 +9,7 @@ from PySide6.QtWidgets import QAbstractScrollArea, QLabel, QTextEdit, QWidget
 from ....ui.common.row_geometry import RowGeometry
 from ....ui.common.scrolling import ScrollMotion
 from ....ui.shell import theme
+from ..reading_index import ReadingIndex, TextPair
 from .selection import ColumnSelection, reading_text
 
 
@@ -18,33 +18,11 @@ READING_LINE_HEIGHT = 26
 SPEAKER_COLOR = "#69798e"
 
 
-@dataclass(frozen=True)
-class TextPair:
-    task_id: str
-    source: str
-    translation: str
-    speaker: str = ""
-
-
 def scene_pairs(snapshot, scene_id):
-    """沿Core的场景顺序配对；仅添加阅读格式，不回写人物名、文本或状态。"""
-    scene = next((item for item in snapshot.manifest["scenes"] if item["id"] == scene_id), None)
-    if scene is None:
-        return ()
-    tasks = {item["id"]: item for item in snapshot.tasks}
-    pairs = []
-    for identifier in scene["task_ids"]:
-        task = tasks[identifier]
-        # 姓名任务留在Core中管理，阅读页只在对白前显示一次姓名。
-        if task.get("type") == "speaker":
-            continue
-        speaker = task.get("speaker") or ""
-        source, translation = task["text"], task.get("translation") or ""
-        if speaker:
-            source = f"{speaker}  [{source}]" if source else ""
-            translation = f"{speaker}  [{translation}]" if translation else ""
-        pairs.append(TextPair(identifier, source, translation, speaker))
-    return tuple(pairs)
+    """沿快照的只读阅读索引取场景行；不遍历全项目，也不回写人物名或状态。"""
+    if hasattr(snapshot, "ensure_reading_index"):
+        return snapshot.ensure_reading_index().scene_pairs(scene_id)
+    return ReadingIndex.build(snapshot).scene_pairs(scene_id)
 
 
 class _ReadingText(QTextEdit):
@@ -129,7 +107,8 @@ class _PairParagraph(QWidget):
     def __init__(self, pair, reader):
         super().__init__(reader.viewport())
         self.pair = pair
-        self.editors = tuple(_ReadingText(text, self, reader, pair.task_id, column, pair.speaker)
+        speakers = (pair.speaker, pair.translation_speaker or pair.speaker)
+        self.editors = tuple(_ReadingText(text, self, reader, pair.task_id, column, speakers[column])
                              for column, text in enumerate((pair.source, pair.translation)))
         for editor in self.editors:
             editor.selectionChanged.connect(lambda target=editor: reader.selection.native_changed(target))

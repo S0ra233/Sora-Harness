@@ -228,6 +228,8 @@ class TranslationContentPage(WhiteSurface):
                 snapshot = load_workspace_project(Path(root).relative_to(Path(workspace)).as_posix(), Path(workspace))
             else:
                 snapshot = _load_snapshot(Path(root))
+            # 在后台线程构建只读阅读索引，避免界面切换场景时重复遍历全项目。
+            snapshot.ensure_reading_index()
             return generation, root, snapshot
         self._job.start(read)
 
