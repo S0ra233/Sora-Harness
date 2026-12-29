@@ -1,15 +1,15 @@
 """连续的双栏阅读；段落只在视口附近创建，任务身份不成为可见卡片。"""
-from dataclasses import dataclass
 from math import ceil
 from time import perf_counter
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextOption
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextOption
 from PySide6.QtWidgets import QAbstractScrollArea, QLabel, QTextEdit, QWidget
 
 from ....ui.common.row_geometry import RowGeometry
 from ....ui.common.scrolling import ScrollMotion
 from ....ui.shell import theme
+from ..reading_index import ReadingIndex, TextPair
 from .selection import ColumnSelection, reading_text
 
 
@@ -18,33 +18,11 @@ READING_LINE_HEIGHT = 26
 SPEAKER_COLOR = "#69798e"
 
 
-@dataclass(frozen=True)
-class TextPair:
-    task_id: str
-    source: str
-    translation: str
-    speaker: str = ""
-
-
 def scene_pairs(snapshot, scene_id):
-    """沿Core的场景顺序配对；仅添加阅读格式，不回写人物名、文本或状态。"""
-    scene = next((item for item in snapshot.manifest["scenes"] if item["id"] == scene_id), None)
-    if scene is None:
-        return ()
-    tasks = {item["id"]: item for item in snapshot.tasks}
-    pairs = []
-    for identifier in scene["task_ids"]:
-        task = tasks[identifier]
-        # 姓名任务留在Core中管理，阅读页只在对白前显示一次姓名。
-        if task.get("type") == "speaker":
-            continue
-        speaker = task.get("speaker") or ""
-        source, translation = task["text"], task.get("translation") or ""
-        if speaker:
-            source = f"{speaker}  [{source}]" if source else ""
-            translation = f"{speaker}  [{translation}]" if translation else ""
-        pairs.append(TextPair(identifier, source, translation, speaker))
-    return tuple(pairs)
+    """沿快照的只读阅读索引取场景行；不遍历全项目，也不回写人物名或状态。"""
+    if hasattr(snapshot, "ensure_reading_index"):
+        return snapshot.ensure_reading_index().scene_pairs(scene_id)
+    return ReadingIndex.build(snapshot).scene_pairs(scene_id)
 
 
 class _ReadingText(QTextEdit):
@@ -58,7 +36,7 @@ class _ReadingText(QTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.setStyleSheet(f"QTextEdit {{ border: none; background: {theme.BACKGROUND}; color: {theme.TEXT}; font-size: {READING_FONT_SIZE}px; padding: 0; selection-background-color: {theme.TEXT_SELECTION}; selection-color: {theme.TEXT}; }}")
+        self.setStyleSheet(f"QTextEdit {{ border: none; background: transparent; color: {theme.TEXT}; font-size: {READING_FONT_SIZE}px; padding: 0; selection-background-color: {theme.TEXT_SELECTION}; selection-color: {theme.TEXT}; }}")
         font = self.font()
         font.setPixelSize(READING_FONT_SIZE)
         self.document().setDefaultFont(font)
@@ -129,11 +107,35 @@ class _PairParagraph(QWidget):
     def __init__(self, pair, reader):
         super().__init__(reader.viewport())
         self.pair = pair
-        self.editors = tuple(_ReadingText(text, self, reader, pair.task_id, column, pair.speaker)
+        self._located = False
+        speakers = (pair.speaker, pair.translation_speaker or pair.speaker)
+        self.editors = tuple(_ReadingText(text, self, reader, pair.task_id, column, speakers[column])
                              for column, text in enumerate((pair.source, pair.translation)))
         for editor in self.editors:
             editor.selectionChanged.connect(lambda target=editor: reader.selection.native_changed(target))
             editor.cursorPositionChanged.connect(lambda target=editor: reader.selection.native_changed(target))
+
+    def set_located(self, located: bool) -> None:
+        if self._located != located:
+            self._located = located
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._located:
+            return
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            highlight = QColor(theme.SEARCH_MATCH)
+            highlight.setAlpha(128)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(highlight)
+            rect = QRectF(self.rect()).adjusted(6, 0, -6, 0)
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setBrush(QColor(theme.ACCENT))
+            painter.drawRoundedRect(QRectF(rect.left(), rect.top() + 2, 3, max(4.0, rect.height() - 4)), 1.5, 1.5)
+        finally:
+            painter.end()
 
     def reflow(self, width, padding, gap):
         column = max(1, (width - padding * 2 - gap) // 2)
@@ -165,6 +167,7 @@ class ParallelTextView(QAbstractScrollArea):
         self.viewport().setAutoFillBackground(True)
         self._pairs = {}
         self._paragraphs = {}
+        self._located_key = None
         self._geometry = RowGeometry(10, estimate=self._estimate)
         self.selection = ColumnSelection(self)
         self._rendering = False
@@ -229,6 +232,8 @@ class ParallelTextView(QAbstractScrollArea):
             if not preserve or incoming.get(key) != paragraph.pair:
                 self._release(key)
         self._pairs = incoming
+        if self._located_key is not None and self._located_key not in incoming:
+            self._located_key = None
         self._geometry.reset(incoming, self._column_width)
         self.selection.paint()
         self._empty.setVisible(not incoming)
@@ -242,6 +247,45 @@ class ParallelTextView(QAbstractScrollArea):
 
     def set_empty_text(self, text):
         self._empty.setText(text)
+
+    def clear_located(self) -> None:
+        if self._located_key is not None and self._located_key in self._paragraphs:
+            self._paragraphs[self._located_key].set_located(False)
+        self._located_key = None
+
+    def _center_row(self, row_key: str) -> None:
+        index = self._geometry.positions[row_key]
+        bar = self.verticalScrollBar()
+        viewport_height = self.viewport().height()
+        row_top = 16 + self._geometry.offset(row_key)
+        row_height = self._geometry.heights[index]
+        visible_height = min(row_height, max(0, viewport_height - 32))
+        desired = round(row_top - max(0, viewport_height - visible_height) / 2)
+        bar.setValue(max(0, min(bar.maximum(), desired)))
+
+    def locate_row(self, row_key: str) -> bool:
+        """按真实行 ID 通过行高索引居中定位；保留整场景上下文并允许自由上下滚动。"""
+        if row_key not in self._geometry.positions:
+            return False
+        previous = self._located_key
+        self._located_key = row_key
+        if previous is not None and previous != row_key and previous in self._paragraphs:
+            self._paragraphs[previous].set_located(False)
+        self.motion.stop()
+        paragraph, _ = self._ensure_paragraph(row_key)
+        paragraph.set_located(True)
+        self._set_range()
+        self._center_row(row_key)
+        if self.isVisible():
+            self._render_window()
+            # 邻近段落测量可能改变行高偏移，再按最新行高索引对齐目标行。
+            self._center_row(row_key)
+            self._position_paragraphs()
+            self.viewport().update()
+        else:
+            self._position_paragraphs()
+            self._schedule()
+        return True
 
     def _release(self, key):
         paragraph = self._paragraphs.pop(key)
@@ -272,6 +316,7 @@ class ParallelTextView(QAbstractScrollArea):
         paragraph = self._paragraphs.get(key)
         if paragraph is None:
             paragraph = _PairParagraph(self._pairs[key], self)
+            paragraph.set_located(key == self._located_key)
             self._paragraphs[key] = paragraph
         changed = paragraph.width() != self.viewport().width() or not paragraph.isVisible()
         if changed:
