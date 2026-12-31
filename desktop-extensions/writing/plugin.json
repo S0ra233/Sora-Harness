@@ -1,0 +1,10 @@
+{
+  "api_version": 2,
+  "version": "0.1.0",
+  "requires_host_api": 2,
+  "id": "writing",
+  "name": "写作工作台",
+  "description": "按工作区绑定书稿目录，提供章节目录浏览、会话阅读位置恢复与本地修订工作流；打开页面不发送模型请求。",
+  "default_enabled": false,
+  "ui_entry": "ui.py:create_ui"
+}
