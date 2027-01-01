@@ -4,11 +4,12 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QApplication, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
 )
 
-from desktop.plugin_api.ui import CloseBlock, ElidedLabel, MotionButton, WhiteSurface, theme
+from desktop.plugin_api.ui import ClickComboBox, CloseBlock, ElidedLabel, MotionButton, WhiteSurface, theme
+from .book_config import BOOK_CONFIG_REL, BookConfig, load_book_config, save_selected_style
 from .book_store import BookCatalog, BookIdentity, DocumentSnapshot, read_document, resolve_book_identity, scan_book
 from .view_state import WritingViewState, WritingViewStore
 
@@ -44,6 +45,7 @@ class WritingWorkspacePage(WhiteSurface):
         self._generation = 0
         self._book: BookIdentity | None = None
         self._catalog: BookCatalog | None = None
+        self._book_config: BookConfig | None = None
         self._current_rel_path: str | None = None
         self._current_doc: DocumentSnapshot | None = None
         self._pending_restore_rel: str | None = None
@@ -129,6 +131,29 @@ class WritingWorkspacePage(WhiteSurface):
         header_row.addWidget(self.refresh_button)
         outer.addWidget(header)
 
+        style_bar = QFrame(self)
+        style_bar.setStyleSheet(f"border-bottom: 1px solid {theme.BORDER}; background: {theme.SIDEBAR};")
+        style_row = QHBoxLayout(style_bar)
+        style_row.setContentsMargins(16, 7, 14, 7)
+        style_row.setSpacing(8)
+        style_label = QLabel("本书文风", style_bar)
+        style_label.setTextFormat(Qt.TextFormat.PlainText)
+        style_label.setStyleSheet(f"color: {theme.MUTED}; font-size: 12px;")
+        self.style_combo = ClickComboBox(style_bar, compact=True)
+        self.style_combo.setAccessibleName("选择本书文风档案")
+        self.style_combo.setMinimumWidth(200)
+        self.style_combo.setMaximumWidth(360)
+        self.style_combo.currentIndexChanged.connect(self._on_style_selected)
+        self.style_hint = ElidedLabel("未绑定书籍")
+        self.style_hint.setStyleSheet(f"color: {theme.MUTED}; font-size: 12px;")
+        self.copy_prompt_button = MotionButton("复制提示给主聊天", variant="ghost", size="small")
+        self.copy_prompt_button.clicked.connect(self._copy_chat_prompt)
+        style_row.addWidget(style_label)
+        style_row.addWidget(self.style_combo)
+        style_row.addWidget(self.style_hint, 1)
+        style_row.addWidget(self.copy_prompt_button)
+        outer.addWidget(style_bar)
+
         self.notice = QLabel(self)
         self.notice.setWordWrap(True)
         self.notice.setTextFormat(Qt.TextFormat.PlainText)
@@ -183,6 +208,10 @@ class WritingWorkspacePage(WhiteSurface):
     def current_rel_path(self) -> str | None:
         return self._current_rel_path
 
+    @property
+    def selected_style_path(self) -> str | None:
+        return self._book_config.selected_style if self._book_config is not None else None
+
     def has_unsaved_draft(self) -> bool:
         """为 D21–D22 编辑态预留的未保存草稿查询钩子；只读阶段恒为 False。"""
         return False
@@ -220,11 +249,13 @@ class WritingWorkspacePage(WhiteSurface):
         self._pending_scan = None
         self._pending_doc = None
         self._catalog = None
+        self._book_config = None
         self._current_rel_path = None
         self._current_doc = None
         self._pending_restore_rel = None
         self._pending_restore_scroll = 0
         self.clear_notice()
+        self._reset_style_bar(enabled=False, hint="未绑定书籍")
 
         if not context.workspace:
             self._book = None
@@ -239,6 +270,7 @@ class WritingWorkspacePage(WhiteSurface):
                 "请先打开或新建一个工作项目会话（一个工作区对应一本书），再发送 /写作 或 /writing 打开本书目录。"
             )
             self.refresh_button.setEnabled(False)
+            self._reset_style_bar(enabled=False, hint="普通聊天未绑定书籍")
             return
 
         try:
@@ -253,6 +285,7 @@ class WritingWorkspacePage(WhiteSurface):
             self.doc_header.setText("无法读取书籍目录")
             self.reader.setPlainText("")
             self.refresh_button.setEnabled(False)
+            self._reset_style_bar(enabled=False, hint="书籍目录不可用")
             self.show_notice(str(exc))
             return
 
@@ -316,22 +349,33 @@ class WritingWorkspacePage(WhiteSurface):
         generation, book_root = request
         self._pending_scan = None
         self._scan_running = request
-        worker = _ReadWorker(lambda: scan_book(book_root), self)
+        worker = _ReadWorker(lambda: (scan_book(book_root), load_book_config(book_root)), self)
         self._scan_worker = worker
-        worker.completed.connect(lambda catalog, req=request: self._on_scan_completed(req, catalog))
+        worker.completed.connect(lambda payload, req=request: self._on_scan_completed(req, payload))
         worker.failed.connect(lambda msg, req=request: self._on_scan_failed(req, msg))
         worker.finished.connect(lambda w=worker: self._on_scan_finished(w))
         worker.start()
 
-    def _on_scan_completed(self, request: tuple[int, str], catalog: BookCatalog) -> None:
+    def _on_scan_completed(self, request: tuple[int, str], payload: tuple[BookCatalog, BookConfig]) -> None:
         generation, book_root = request
         if self._book is None or generation != self._generation or book_root != self._book.root:
             return
+        catalog, book_config = payload
         self._catalog = catalog
-        if self._store.error is None:
-            self.clear_notice()
+        self._book_config = book_config
+        notices = []
+        if self._store.error:
+            notices.append(self._store.error)
+        if book_config.error:
+            notices.append(book_config.error)
         if catalog.truncated:
-            self.show_notice("书目录条目较多，列表仅展示前 2000 项扫描结果。")
+            notices.append("书目录条目较多，列表仅展示前 2000 项扫描结果。")
+        if notices:
+            self.show_notice("\n".join(notices))
+        else:
+            self.clear_notice()
+
+        self._populate_style_bar(catalog, book_config)
 
         self.doc_list.blockSignals(True)
         self.doc_list.clear()
@@ -469,6 +513,116 @@ class WritingWorkspacePage(WhiteSurface):
     def _on_scroll_changed(self, _value: int) -> None:
         if self._book is not None and self._current_doc is not None and self._context.conversation_id:
             self._scroll_save_timer.start()
+
+    def _reset_style_bar(self, *, enabled: bool, hint: str) -> None:
+        self.style_combo.blockSignals(True)
+        self.style_combo.clear()
+        self.style_combo.addItem("（未选定文风）", None)
+        self.style_combo.setEnabled(enabled)
+        self.style_combo.blockSignals(False)
+        self.style_hint.setText(hint)
+        self.copy_prompt_button.setEnabled(enabled)
+
+    def _populate_style_bar(self, catalog: BookCatalog, config: BookConfig) -> None:
+        style_docs = [doc for doc in catalog.documents if doc.category == "文风"]
+        self.style_combo.blockSignals(True)
+        self.style_combo.clear()
+        self.style_combo.addItem("（未选定文风）", None)
+        for doc in style_docs:
+            self.style_combo.addItem(f"{doc.title}（{doc.rel_path}）", doc.rel_path)
+
+        selected = config.selected_style
+        selected_index = 0
+        if selected is not None:
+            existing_index = self.style_combo.findData(selected)
+            if existing_index >= 0:
+                selected_index = existing_index
+            else:
+                self.style_combo.addItem(f"{selected}（文件缺失）", selected)
+                selected_index = self.style_combo.count() - 1
+        self.style_combo.setCurrentIndex(selected_index)
+        self.style_combo.setEnabled(True)
+        self.style_combo.blockSignals(False)
+        self.copy_prompt_button.setEnabled(True)
+
+        if selected is not None and config.error is None:
+            self.style_hint.setText(f"已选定：{selected}（记录于 {BOOK_CONFIG_REL}）")
+        elif selected is not None and config.error is not None:
+            self.style_hint.setText("已选文风缺失，请重新选择")
+        elif style_docs:
+            self.style_hint.setText(f"有 {len(style_docs)} 份文风候选，尚未选定")
+        else:
+            self.style_hint.setText("暂无文风档案，可在主聊天拆解参考或自行填写")
+
+    def select_style(self, rel_path: str | None) -> bool:
+        """按相对路径切换本书文风选择，供界面或测试调用。"""
+        index = self.style_combo.findData(rel_path)
+        if index < 0:
+            return False
+        self.style_combo.setCurrentIndex(index)
+        return True
+
+    def _on_style_selected(self, index: int) -> None:
+        if self._book is None or index < 0:
+            return
+        rel_path = self.style_combo.itemData(index)
+        if self._book_config is not None and rel_path == self._book_config.selected_style and self._book_config.error is None:
+            return
+        try:
+            updated = save_selected_style(self._book.root, rel_path)
+        except (OSError, ValueError) as exc:
+            self.show_notice(f"本书文风保存失败：{exc}")
+            if self._catalog is not None and self._book_config is not None:
+                self._populate_style_bar(self._catalog, self._book_config)
+            return
+        self._book_config = updated
+        if self._store.error is None:
+            self.clear_notice()
+        if self._catalog is not None:
+            self._populate_style_bar(self._catalog, updated)
+
+    def build_chat_prompt(self) -> str:
+        """按当前书与选中文档生成给主聊天的本地协作提示，绝不直接调用模型。"""
+        if self._book is None:
+            return ""
+        selected_style = self.selected_style_path
+        current_item = None
+        if self._catalog is not None and self._current_rel_path is not None:
+            current_item = next((doc for doc in self._catalog.documents if doc.rel_path == self._current_rel_path), None)
+        has_refs = self._catalog is not None and any(doc.category == "参考" for doc in self._catalog.documents)
+
+        if current_item is not None and current_item.category == "参考":
+            return (
+                f"请加载 novel-writing 技能，读取参考材料 `{current_item.rel_path}`，"
+                "按 01_style_extraction.md 提取叙述视角、句式节奏、对话与感官特征，"
+                "分别输出到 `拆解记录/` 和 `文风档案/` 下的新候选文件。"
+                "本次仅做参考拆解与文风候选提炼，不要生成小说正文，也不要修改大纲。"
+            )
+        if not selected_style and not has_refs:
+            return (
+                "请加载 novel-writing 技能。本书目录目前还没有参考材料和文风档案，"
+                "请先提出 3 到 5 个简短问题了解我对叙述视角、节奏、对话与禁忌的偏好，"
+                "帮我起草一份可编辑的文风候选保存到 `文风档案/`。本次只拟定文风，不生成正文。"
+            )
+        style_line = (
+            f"本书已选定文风：`{selected_style}`（见 `{BOOK_CONFIG_REL}`）。"
+            if selected_style
+            else f"本书尚未选定文风（`{BOOK_CONFIG_REL}` 未设置），请先提醒我确认采用的文风档案。"
+        )
+        doc_line = f"当前查看文档：`{self._current_rel_path}`。" if self._current_rel_path else ""
+        return (
+            f"请加载 novel-writing 技能继续本书《{self._book.title}》的创作协作。"
+            f"{style_line}{doc_line}请先说明本次实际读取了哪些本地相对路径资料，再执行下一步。"
+        )
+
+    def _copy_chat_prompt(self) -> None:
+        prompt = self.build_chat_prompt()
+        if not prompt:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(prompt)
+        self.style_hint.setText("已复制协作提示到剪贴板，可粘贴到主聊天发送")
 
     def _persist_view_state(self) -> None:
         if self._book is None or not self._context.conversation_id or self._current_doc is None:

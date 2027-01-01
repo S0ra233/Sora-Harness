@@ -13,7 +13,7 @@ MAX_DOC_BYTES = 8 * 1024 * 1024
 READABLE_SUFFIXES = frozenset({".md", ".markdown", ".txt"})
 IGNORED_DIR_NAMES = frozenset({".git", ".hg", ".svn", ".venv", "__pycache__", "node_modules", ".writing"})
 
-CATEGORY_ORDER = ("大纲", "细纲", "正文", "文风", "设定", "审阅", "台账", "其他")
+CATEGORY_ORDER = ("大纲", "细纲", "正文", "文风", "参考", "设定", "审阅", "台账", "其他")
 _TOP_DIR_CATEGORIES = {
     "大纲": "大纲",
     "路线": "大纲",
@@ -26,10 +26,13 @@ _TOP_DIR_CATEGORIES = {
     "chapters": "正文",
     "drafts": "正文",
     "文风档案": "文风",
-    "拆解记录": "文风",
-    "语料": "文风",
     "style": "文风",
-    "references": "文风",
+    "styles": "文风",
+    "拆解记录": "参考",
+    "语料": "参考",
+    "参考": "参考",
+    "references": "参考",
+    "corpus": "参考",
     "setting": "设定",
     "settings": "设定",
     "character": "设定",
