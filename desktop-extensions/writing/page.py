@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
 from desktop.plugin_api.ui import ClickComboBox, CloseBlock, ElidedLabel, MotionButton, WhiteSurface, theme
 from .book_config import BOOK_CONFIG_REL, BookConfig, load_book_config, save_selected_style
 from .book_store import BookCatalog, BookIdentity, DocumentSnapshot, read_document, resolve_book_identity, scan_book
+from .outline_trace import (
+    OutlineTrace, build_outline_prompt, format_trace_summary, inspect_outline_trace, is_outline_candidate_path,
+)
 from .view_state import WritingViewState, WritingViewStore
 
 
@@ -48,6 +51,7 @@ class WritingWorkspacePage(WhiteSurface):
         self._book_config: BookConfig | None = None
         self._current_rel_path: str | None = None
         self._current_doc: DocumentSnapshot | None = None
+        self._current_trace: OutlineTrace | None = None
         self._pending_restore_rel: str | None = None
         self._pending_restore_scroll: int = 0
 
@@ -182,6 +186,17 @@ class WritingWorkspacePage(WhiteSurface):
         )
         right_layout.addWidget(self.doc_header)
 
+        self.trace_bar = QLabel(right)
+        self.trace_bar.setWordWrap(True)
+        self.trace_bar.setTextFormat(Qt.TextFormat.PlainText)
+        self.trace_bar.setAccessibleName("细纲来源与审阅状态")
+        self.trace_bar.setStyleSheet(
+            f"color: {theme.MUTED}; font-size: 12px; padding: 7px 24px; "
+            f"border-bottom: 1px solid {theme.BORDER}; background: {theme.SIDEBAR};"
+        )
+        self.trace_bar.hide()
+        right_layout.addWidget(self.trace_bar)
+
         self.reader = QPlainTextEdit(right)
         self.reader.setReadOnly(True)
         self.reader.setAccessibleName("书稿只读正文")
@@ -211,6 +226,10 @@ class WritingWorkspacePage(WhiteSurface):
     @property
     def selected_style_path(self) -> str | None:
         return self._book_config.selected_style if self._book_config is not None else None
+
+    @property
+    def current_trace(self) -> OutlineTrace | None:
+        return self._current_trace
 
     def has_unsaved_draft(self) -> bool:
         """为 D21–D22 编辑态预留的未保存草稿查询钩子；只读阶段恒为 False。"""
@@ -252,9 +271,12 @@ class WritingWorkspacePage(WhiteSurface):
         self._book_config = None
         self._current_rel_path = None
         self._current_doc = None
+        self._current_trace = None
         self._pending_restore_rel = None
         self._pending_restore_scroll = 0
         self.clear_notice()
+        self.trace_bar.clear()
+        self.trace_bar.hide()
         self._reset_style_bar(enabled=False, hint="未绑定书籍")
 
         if not context.workspace:
@@ -392,6 +414,9 @@ class WritingWorkspacePage(WhiteSurface):
         if not catalog.documents:
             self._current_rel_path = None
             self._current_doc = None
+            self._current_trace = None
+            self.trace_bar.clear()
+            self.trace_bar.hide()
             self.doc_header.setText("本书目录暂无可浏览文稿")
             self.reader.setPlainText(
                 "当前书根下未找到 .md 或 .txt 文稿。\n\n"
@@ -459,14 +484,24 @@ class WritingWorkspacePage(WhiteSurface):
         generation, book_root, rel_path = request
         self._pending_doc = None
         self._doc_running = request
-        worker = _ReadWorker(lambda: read_document(book_root, rel_path), self)
+
+        def _load():
+            snapshot = read_document(book_root, rel_path)
+            trace = inspect_outline_trace(book_root, snapshot) if is_outline_candidate_path(snapshot.rel_path) else None
+            return snapshot, trace
+
+        worker = _ReadWorker(_load, self)
         self._doc_worker = worker
-        worker.completed.connect(lambda snap, req=request: self._on_doc_completed(req, snap))
+        worker.completed.connect(lambda payload, req=request: self._on_doc_completed(req, payload))
         worker.failed.connect(lambda msg, req=request: self._on_doc_failed(req, msg))
         worker.finished.connect(lambda w=worker: self._on_doc_finished(w))
         worker.start()
 
-    def _on_doc_completed(self, request: tuple[int, str, str], snapshot: DocumentSnapshot) -> None:
+    def _on_doc_completed(
+        self,
+        request: tuple[int, str, str],
+        payload: tuple[DocumentSnapshot, OutlineTrace | None],
+    ) -> None:
         generation, book_root, rel_path = request
         if (
             self._book is None
@@ -475,8 +510,27 @@ class WritingWorkspacePage(WhiteSurface):
             or rel_path != self._current_rel_path
         ):
             return
+        snapshot, trace = payload
         self._current_doc = snapshot
-        self.doc_header.setText(f"{self._book.title} · {snapshot.rel_path} · 只读")
+        self._current_trace = trace
+        if trace is not None:
+            self.doc_header.setText(f"{self._book.title} · {snapshot.rel_path} · {trace.status_label} · 只读")
+            self.trace_bar.setText(format_trace_summary(trace))
+            if trace.source_state in ("changed", "missing", "invalid") or trace.parse_error is not None:
+                self.trace_bar.setStyleSheet(
+                    f"color: {theme.ERROR}; font-size: 12px; padding: 7px 24px; "
+                    f"border-bottom: 1px solid {theme.BORDER}; background: {theme.SIDEBAR};"
+                )
+            else:
+                self.trace_bar.setStyleSheet(
+                    f"color: {theme.MUTED}; font-size: 12px; padding: 7px 24px; "
+                    f"border-bottom: 1px solid {theme.BORDER}; background: {theme.SIDEBAR};"
+                )
+            self.trace_bar.show()
+        else:
+            self.doc_header.setText(f"{self._book.title} · {snapshot.rel_path} · 只读")
+            self.trace_bar.clear()
+            self.trace_bar.hide()
         self.reader.verticalScrollBar().blockSignals(True)
         self.reader.setPlainText(snapshot.text)
         scroll_target = self._pending_restore_scroll if self._pending_restore_rel == snapshot.rel_path else 0
@@ -590,6 +644,7 @@ class WritingWorkspacePage(WhiteSurface):
         if self._catalog is not None and self._current_rel_path is not None:
             current_item = next((doc for doc in self._catalog.documents if doc.rel_path == self._current_rel_path), None)
         has_refs = self._catalog is not None and any(doc.category == "参考" for doc in self._catalog.documents)
+        has_styles = self._catalog is not None and any(doc.category == "文风" for doc in self._catalog.documents)
 
         if current_item is not None and current_item.category == "参考":
             return (
@@ -598,11 +653,21 @@ class WritingWorkspacePage(WhiteSurface):
                 "分别输出到 `拆解记录/` 和 `文风档案/` 下的新候选文件。"
                 "本次仅做参考拆解与文风候选提炼，不要生成小说正文，也不要修改大纲。"
             )
-        if not selected_style and not has_refs:
+        if not selected_style and not has_refs and not has_styles:
             return (
                 "请加载 novel-writing 技能。本书目录目前还没有参考材料和文风档案，"
                 "请先提出 3 到 5 个简短问题了解我对叙述视角、节奏、对话与禁忌的偏好，"
                 "帮我起草一份可编辑的文风候选保存到 `文风档案/`。本次只拟定文风，不生成正文。"
+            )
+        if current_item is not None and current_item.category in ("大纲", "细纲") and self._catalog is not None:
+            return build_outline_prompt(
+                book_title=self._book.title,
+                catalog=self._catalog,
+                selected_style=selected_style,
+                current_rel_path=current_item.rel_path,
+                current_category=current_item.category,
+                current_snapshot=self._current_doc,
+                current_trace=self._current_trace if current_item.category == "细纲" else None,
             )
         style_line = (
             f"本书已选定文风：`{selected_style}`（见 `{BOOK_CONFIG_REL}`）。"
